@@ -16,10 +16,12 @@
     ③ 滚动预测实验     → morf_digital_trade.py
     ④ 变量重要性与消融 → morf_digital_trade.py
     ⑤ 说明与版本       → —
+    ⑥ 2026—2027 年度预测 → forecast_long.py
 """
 
 import os
 import sys
+import math
 from datetime import date
 
 import matplotlib
@@ -37,10 +39,11 @@ if BASE_DIR not in sys.path:
 
 import morf_digital_trade as mdt      # 功能模块一：算法与实验
 import make_figures as mfig           # 功能模块二：文献计量图
+import forecast_long as flg           # 功能模块三：长期预测与年度回测
 
 # ------------------------------------------------------------------ 版本信息
-VERSION = "v1.1.0"
-BUILD_DATE = "2026-12-08"
+VERSION = "v1.2.0"
+BUILD_DATE = "2026-12-10"
 AUTHOR = "24001077 林子逸"
 
 st.set_page_config(
@@ -158,6 +161,7 @@ MODULES = [
     "③ 滚动预测实验",
     "④ 变量重要性与消融",
     "⑤ 说明与版本",
+    "⑥ 2026—2027 年度预测",
 ]
 module = st.sidebar.radio("功能模块", MODULES, index=2)
 st.sidebar.divider()
@@ -177,6 +181,8 @@ horizons = tuple(DEFAULT["horizons"])
 n_origins = DEFAULT["n_origins"]
 models = ("MORF", "RF-Indep", "GBDT", "VAR1", "RW")
 mode = "growth"
+lam12, anchor_k, season_years = 0.54, flg.ANCHOR_K, flg.SEASON_YEARS
+lam_scale, lam_floor = flg.LAM_SCALE, 0.20
 
 if module == "① 数据与特征工程":
     st.sidebar.markdown("**数据参数**  ·  调用 `morf_digital_trade.py`")
@@ -206,6 +212,22 @@ elif module in ("③ 滚动预测实验", "④ 变量重要性与消融"):
         if module == "③ 滚动预测实验":
             n_origins = st.slider("滚动起点个数", 4, 20, DEFAULT["n_origins"], 1)
         st.caption("改动任一参数都会触发重算（约 2—3 分钟）。")
+
+elif module == "⑥ 2026—2027 年度预测":
+    st.sidebar.markdown("**长期预测选项** ·  调用 `forecast_long.py`")
+    lam12 = st.sidebar.slider(
+        "12 步收缩系数 λ₁₂", 0.30, 0.90, 0.54, 0.02,
+        help="越大越信模型自己的判断；越小越把“一年后”的预测拉回历史平均增速。"
+             "1.00 = 完全信模型，0.30 = 基本按历史趋势走")
+    anchor_k = st.sidebar.slider(
+        "基准窗口（月）", 1, 6, flg.ANCHOR_K, 1,
+        help="用最近几个月的“去季节”均值作为整条路径的基准；取 1 即直接用当月起算")
+    season_years = st.sidebar.slider(
+        "季节形状窗口（年）", 3, 8, flg.SEASON_YEARS, 1,
+        help="用最近几年估计月度季节形状，再据此把全年锚点分配到十二个月")
+    lam_scale = -11.0 / math.log(lam12) if lam12 < 1 else 99.0
+    st.sidebar.caption("三项都是后处理参数：改动后秒级重算，不重新训练模型。"
+                       "回测指标与预测路径会同步变化，便于做敏感性分析。")
 
 recalc = st.sidebar.button("🔄 修改后重新计算", width="stretch", type="primary")
 if recalc:
@@ -492,6 +514,144 @@ def page_importance():
         st.dataframe(tab, width="stretch", hide_index=True)
 
 
+# ================================================================== ⑥ 长期预测
+@st.cache_data(show_spinner=False)
+def load_raws_cached():
+    """读取 fit_raw() 保存的四个起点原始输出（很小，秒开）"""
+    return flg.load_raws()
+
+
+def _plot_forecast(dfp, fc, code):
+    hist = dfp[code].iloc[-37:]
+    f = fc[fc.code == code].sort_values("date")
+    base_x, base_y = dfp.index[-1], float(dfp[code].iloc[-1])
+    xs = [base_x] + list(f["date"])
+    ys = [base_y] + list(f["pred"])
+    lo = [base_y] + list(f["lo"])
+    hi = [base_y] + list(f["hi"])
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=hist.index, y=hist.values, name="历史实际",
+                             mode="lines", line=dict(color="#222222", width=2.4)))
+    fig.add_trace(go.Scatter(x=xs, y=hi, line=dict(width=0), showlegend=False,
+                             hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=xs, y=lo, name="10%—90% 区间", fill="tonexty",
+                             fillcolor="rgba(31,78,121,0.16)", line=dict(width=0),
+                             hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=xs, y=ys, name="预测（2026—2027）",
+                             mode="lines+markers", marker=dict(size=4),
+                             line=dict(color=C_MAIN, width=2.6)))
+    fig.add_vline(x=str(dfp.index[-1].date()), line=dict(color=C_ACC, width=1, dash="dash"))
+    j = mdt.CODES.index(code)
+    fig.update_layout(title=f"{mdt.NAMES[j]}：历史 + 预测（起点 2025-12）",
+                      yaxis_title=mdt.UNITS[j], height=430, **PLOT_LAYOUT)
+    return fig
+
+
+def _plot_backtest(bt, code):
+    g = bt[bt.code == code]
+    colors = {2023: "#8c8c8c", 2024: "#2e8b57", 2025: "#1f4e79"}
+    fig = go.Figure()
+    for y, gy in g.groupby("year"):
+        gy = gy.sort_values("h")
+        fig.add_trace(go.Scatter(x=gy.h, y=gy.true, name=f"{y} 实际", mode="lines",
+                                 line=dict(color=colors[y], width=2.4)))
+        fig.add_trace(go.Scatter(x=gy.h, y=gy.pred, name=f"{y} 预测", mode="lines+markers",
+                                 marker=dict(size=5),
+                                 line=dict(color=colors[y], width=1.4, dash="dot")))
+    j = mdt.CODES.index(code)
+    fig.update_layout(title=f"{mdt.NAMES[j]}：三个年度的整年回测（实线=实际，点线=预测）",
+                      xaxis_title="预测步长（月）", yaxis_title=mdt.UNITS[j],
+                      xaxis=dict(tickmode="linear", tick0=1, dtick=1), height=430, **PLOT_LAYOUT)
+    return fig
+
+
+def page_long():
+    st.title("⑥ 2026—2027 年度预测与年度回测")
+    st.caption("调用模块：`forecast_long.py` → `fit_raw()` / `reconstruct()`"
+               "（模型只训练一次并存盘，页面左侧的选项都只做后处理，秒级重算）")
+
+    raws = load_raws_cached()
+    if raws is None:
+        st.warning("尚未生成原始输出。点下方按钮训练一次（约 2 分钟），之后所有选项都是秒级。")
+        if st.button("▶ 训练并保存（约 2 分钟）", type="primary"):
+            with st.spinner("正在训练多步模型（24 步 + 三年回测）…"):
+                flg.export_raw(flg.simulate_panel(96, flg.SEED))
+            st.cache_data.clear()
+            st.rerun()
+        return
+
+    dfp = get_panel(periods, seed)
+    R = flg.rebuild_all(dfp, raws, lam_floor, anchor_k, season_years, lam_scale)
+    fc, bt, bm, summ = R["fc"], R["bt"], R["bm"], R["summary"]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("整年月度误差", f"{bm.MAPE.mean():.2f}%", "三年 × 六指标")
+    c2.metric("年度合计误差", f"{bm.annual_err.abs().mean():.2f}%", "年度口径")
+    c3.metric("月度方向命中", f"{bm.dir_hit.mean():.1f}%", "涨跌判断")
+    c4.metric("当前选项", f"λ₁₂ = {lam12:.2f}", f"基准 {anchor_k} 月 / 季节 {season_years} 年")
+
+    st.caption("左侧三个滑块是后处理选项：改完预测路径、区间，以及上面三个回测指标会同时更新——"
+               "回测与预测用的是同一套构造方式，口径一致。")
+
+    t1, t2, t3 = st.tabs(["2027 年 12 个月", "年度回测", "年度汇总与下载"])
+
+    with t1:
+        y = st.radio("年份", [2027, 2026], horizontal=True, key="ly")
+        sub = fc[fc.date.dt.year == y]
+        piv = sub.pivot(index="date", columns="name", values="pred")
+        piv.index = [f"{d.month} 月" for d in piv.index]
+        deti_name = mdt.NAMES[mdt.CODES.index("deti")]
+        tot = piv.sum()
+        tot[deti_name] = piv[deti_name].mean()
+        piv2 = pd.concat([piv, pd.DataFrame([tot], index=["全年合计（指数为年均）"])])
+        SHORT = {"跨境电商进出口额": "跨境电商", "数字服务贸易额": "数字服务",
+                 "可数字化交付服务出口额": "数字化交付出口", "数字订购贸易进口额": "数字订购进口",
+                 "跨境电子支付结算额": "跨境支付", "数字贸易发展指数": "发展指数"}
+        piv2 = piv2.rename(columns=SHORT)
+        st.markdown(f"**{y} 年逐月预测值**（调整左侧选项，下表与下图立即更新）")
+        st.dataframe(piv2.style.format("{:,.1f}"), width="stretch")
+        st.caption("金额类指标为当月值，末行为全年合计；发展指数末行为年均值（指数求和无意义）。"
+                   "单位：亿元 / 亿美元 / 点（发展指数）。")
+
+        code = st.selectbox("看图指标", mdt.CODES, index=0, key="lc",
+                            format_func=lambda c: mdt.NAMES[mdt.CODES.index(c)])
+        st.plotly_chart(_plot_forecast(dfp, fc, code), width="stretch")
+
+    with t2:
+        st.markdown(
+            "把 2022-12、2023-12、2024-12 当成“当时不知道未来”的起点，**只用起点及以前的数据**训练，"
+            "一次性预测接下来 12 个月，再与实际值比对。三年都没有参与训练，是真正的样本外检验。"
+        )
+        code2 = st.selectbox("看图指标", mdt.CODES, index=0, key="bc",
+                             format_func=lambda c: mdt.NAMES[mdt.CODES.index(c)])
+        st.plotly_chart(_plot_backtest(bt, code2), width="stretch")
+
+        st.markdown("**分指标误差 MAPE（%，越小越好）**")
+        pv = bm.pivot(index="name", columns="year", values="MAPE").round(2)
+        pv["三年均值"] = pv.mean(axis=1).round(2)
+        pv = pv.reset_index().rename(columns={"name": "指标", 2023: "2023年",
+                                              2024: "2024年", 2025: "2025年"})
+        st.dataframe(pv, width="stretch", hide_index=True)
+        st.caption("指数类指标年增速仅约 2%，月度信噪比最低，相对误差天然偏高；"
+                   "其余五个金额类指标整年平均误差在 2%—6%。")
+
+    with t3:
+        y3 = st.radio("目标年份", [2027, 2026], horizontal=True, key="sy")
+        cols = ["name", "unit", "口径", "2025实际", f"{y3}预测", f"{y3}同比%",
+                f"{y3}区间下", f"{y3}区间上"]
+        show = summ[cols].copy()
+        fmt = {c: "{:,.1f}" for c in cols[3:] if c != f"{y3}同比%"}
+        fmt[f"{y3}同比%"] = "{:+.1f}%"
+        st.dataframe(show.style.format(fmt), width="stretch", hide_index=True)
+        st.caption("区间为 10%—90% 区间，宽度取自上面回测中同一步长的误差分布，不依赖正态假设。")
+
+        out = fc[["date", "code", "name", "unit", "h", "pred", "lo", "hi"]].copy()
+        st.download_button("⬇ 下载当前选项下的 24 个月预测 CSV",
+                           out.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
+                           file_name="forecast_2026_2027.csv", mime="text/csv")
+
+
 # ================================================================== ⑤ 说明
 def page_about():
     st.title("⑤ 说明与版本")
@@ -510,19 +670,21 @@ def page_about():
         "app.py                 界面交互层：只负责布局、参数与图表编排\n"
         "morf_digital_trade.py  功能模块一：数据生成、特征构造、多输出随机森林、基准模型、滚动评估\n"
         "make_figures.py        功能模块二：概念模型图、PRISMA 流程、年度分布、方法—领域热力图\n"
+        "forecast_long.py       功能模块三：24 步长期外推、年度回测、区间与年度汇总\n"
         "figures/               图片输出目录（界面与论文共用同一批插图）\n"
         "results/               面板数据、预测明细、误差汇总",
         language="text",
     )
     st.markdown("#### 二、模块调用关系")
     st.table(pd.DataFrame({
-        "界面模块": ["① 数据与特征", "② 文献计量图表", "③ 滚动预测实验", "④ 重要性与消融"],
+        "界面模块": ["① 数据与特征", "② 文献计量图表", "③ 滚动预测实验", "④ 重要性与消融", "⑥ 年度预测"],
         "调用的 py 文件": ["morf_digital_trade.py", "make_figures.py",
-                          "morf_digital_trade.py", "morf_digital_trade.py"],
+                          "morf_digital_trade.py", "morf_digital_trade.py", "forecast_long.py"],
         "调用的函数": ["simulate_panel / build_features",
                      "fig_concept_map / fig_prisma / fig_distribution / fig_heatmap",
                      "rolling_evaluation / aggregate",
-                     "build_features / MultiOutputRandomForest"],
+                     "build_features / MultiOutputRandomForest",
+                     "annual_backtest / annual_forecast / annual_summary"],
     }))
     st.markdown("#### 三、参数说明")
     st.table(pd.DataFrame({
@@ -549,6 +711,7 @@ PAGES = {
     "③ 滚动预测实验": page_forecast,
     "④ 变量重要性与消融": page_importance,
     "⑤ 说明与版本": page_about,
+    "⑥ 2026—2027 年度预测": page_long,
 }
 try:
     PAGES[module]()
